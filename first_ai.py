@@ -1,0 +1,20 @@
+
+import os
+from dotenv import load_dotenv
+from google import genai
+
+
+load_dotenv(override=True)
+
+client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY")
+)
+
+response = client.models.generate_content(
+    model=os.getenv("GEMINI_MODEL"),
+    contents="Explain Python  FastAPI in simple words."
+)
+
+
+print(response.text)
+
