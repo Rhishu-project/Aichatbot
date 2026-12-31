@@ -18,78 +18,71 @@ from app.prompts.chatbot_prompts import (
     get_system_instruction
 )
 
-
-MAX_HISTORY = max(
-    2,
-    int(os.getenv(
-        "CHAT_MAX_HISTORY_MESSAGES",
-        "20"
-    ))
-)
-
-# Keep complete user/model message pairs
-MAX_HISTORY -= MAX_HISTORY % 2
-
+MAX_HISTORY = max(1,int(os.getenv("CHAT_MAX_HISTORY_MESSAGES","20")))
 
 class ChatbotService:
 
     def __init__(self):
 
         self.repository = chat_repository
-
         self.model = MODEL
 
 
-    # Create session
-    def create_session(
-        self,
-        title,
-        assistant_type
-    ):
+    # # Create session
+    # def create_session(
+    #     self,
+    #     title,
+    #     assistant_type
+    # ):
 
-        return self.repository.create_session(
-            title,
-            assistant_type
-        )
-
-
-    # Get session list
-    def get_sessions(self):
-
-        return self.repository.get_sessions()
+    #     return self.repository.create_session(
+    #         title,
+    #         assistant_type
+    #     )
 
 
-    # Get conversation history
-    def get_history(self, session_id):
+    # # Get session list
+    # def get_sessions(self):
 
-        session = self.repository.get_session(
-            session_id
-        )
+    #     return self.repository.get_sessions()
 
-        return session.messages
+
+    # # Get conversation history
+    # def get_history(self, session_id):
+
+    #     session = self.repository.get_session(
+    #         session_id
+    #     )
+
+    #     return session.messages
 
 
     # Prepare Gemini conversation context
-    def prepare_contents(
+    async def prepare_contents(
         self,
-        session,
+        user_id,
+        session_id,
         question
     ):
 
-        contents = []
-
-        recent_messages = (
-            session.messages[-MAX_HISTORY:]
+        history = await self.repository.get_history(
+            user_id,session_id,limit=MAX_HISTORY
         )
 
-        for message in recent_messages:
+        contents = []
+
+        # recent_messages = (
+        #     session.messages[-MAX_HISTORY:]
+        # )
+
+        for message in history:
 
             contents.append(
                 types.Content(
-                    role=message.role,
+                    role=message["role"],
                     parts=[
                         types.Part.from_text(
-                            text=message.content
+                            text=message["content"]
                         )
                     ]
                 )
@@ -115,38 +108,24 @@ class ChatbotService:
 
         return types.GenerateContentConfig(
             system_instruction=(
-                get_system_instruction(
-                    session.assistant_type
-                )
+                get_system_instruction(session["assistant_type"])
             ),
             temperature=float(
-                os.getenv(
-                    "GEMINI_TEMPERATURE",
-                    "0.7"
-                )
+                os.getenv("GEMINI_TEMPERATURE","0.7")
             ),
             max_output_tokens=int(
-                os.getenv(
-                    "GEMINI_MAX_TOKENS",
-                    "2048"
-                )
+                os.getenv("GEMINI_MAX_TOKENS","2048")
             )
         )
 
 
     # Gemini generation with retry
-    async def generate_with_retry(
-        self,
-        contents,
-        config
-    ):
+    async def generate_with_retry(self, contents, config):
 
         max_attempts = 5
-
         for attempt in range(max_attempts):
 
             try:
-
                 return await (
                     client.aio.models.generate_content(
                         model=self.model,
@@ -156,33 +135,25 @@ class ChatbotService:
                 )
 
             except errors.APIError as error:
-
-                if error.code not in (
-                    429, 500, 502, 503, 504
-                ):
+                if error.code not in (429, 500, 502, 503, 504):
                     raise
 
                 if attempt == max_attempts - 1:
                     raise
 
-                delay = 2 ** attempt
-
-                jitter = random.uniform(
-                    0,
-                    0.5
-                )
-
                 await asyncio.sleep(
-                    delay + jitter
+                    2 ** attempt
+                    + random.uniform(0, 0.5)
                 )
 
 
     # Send normal chatbot message
-    async def send_message(
-        self,
-        session_id,
-        question
-    ):
+    async def send_message(self,user_id,session_id,question):
+
+        await self.repository.get_session(
+            user_id,    
+            session_id
+        )
 
         lock = self.repository.get_lock(
             session_id
@@ -193,11 +164,13 @@ class ChatbotService:
             start_time = time.perf_counter()
 
             session = self.repository.get_session(
+                user_id,
                 session_id
             )
 
             contents = self.prepare_contents(
-                session,
+                user_id,
+                session_id,
                 question
             )
 
@@ -214,15 +187,14 @@ class ChatbotService:
 
             if not answer:
 
-                raise ValueError(
-                    "Gemini returned no text"
-                )
+                raise ValueError("Gemini returned no text")
 
             # Save only after successful generation
             self.repository.save_turn(
+                user_id,
                 session_id,
                 question,
-                answer
+                answer  
             )
 
             usage = response.usage_metadata
@@ -231,10 +203,7 @@ class ChatbotService:
                 "session_id": session_id,
                 "answer": answer,
                 "model": self.model,
-                "response_time": round(
-                    time.perf_counter() - start_time,
-                    3
-                ),
+                "response_time": round(time.perf_counter() - start_time, 3),
                 "usage": {
                     "input_tokens": (
                         usage.prompt_token_count or 0
@@ -257,11 +226,11 @@ class ChatbotService:
 
 
     # Streaming chatbot with memory
-    async def stream_message(
-        self,
-        session_id,
-        question
-    ):
+    async def stream_message(self,user_id,session_id,question):
+        await self.repository.get_session(
+            user_id,
+            session_id
+        )
 
         lock = self.repository.get_lock(
             session_id
@@ -269,12 +238,14 @@ class ChatbotService:
 
         async with lock:
 
-            session = self.repository.get_session(
+            session = await self.repository.get_session(
+                user_id,
                 session_id
             )
 
-            contents = self.prepare_contents(
-                session,
+            contents = await self.prepare_contents(
+                user_id,
+                session_id,
                 question
             )
 
@@ -302,50 +273,47 @@ class ChatbotService:
 
                     yield chunk.text
 
-            complete_answer = "".join(
-                answer_parts
-            )
+            answer = "".join(answer_parts)
 
-            if not complete_answer:
+            if not answer:
 
                 raise ValueError(
-                    "No text returned by Gemini"
+                    "Empty streaming response"
                 )
 
-            # Save complete streamed response
-            self.repository.save_turn(
+            await self.repository.save_turn(
+                user_id,
                 session_id,
                 question,
-                complete_answer
+                answer
             )
-
 
     # Clear conversation history
-    async def clear_history(self, session_id):
+    # async def clear_history(self, session_id):
 
-        lock = self.repository.get_lock(
-            session_id
-        )
+    #     lock = self.repository.get_lock(
+    #         session_id
+    #     )
 
-        async with lock:
+    #     async with lock:
 
-            return self.repository.clear_history(
-                session_id
-            )
+    #         return self.repository.clear_history(
+    #             session_id
+    #         )
 
 
     # Delete conversation
-    async def delete_session(self, session_id):
+    # async def delete_session(self, session_id):
 
-        lock = self.repository.get_lock(
-            session_id
-        )
+    #     lock = self.repository.get_lock(
+    #         session_id
+    #     )
 
-        async with lock:
+    #     async with lock:
 
-            self.repository.delete_session(
-                session_id
-            )
+    #         self.repository.delete_session(
+    #             session_id
+    #         )
 
 
 chatbot_service = ChatbotService()

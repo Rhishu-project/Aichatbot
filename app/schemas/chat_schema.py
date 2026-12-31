@@ -52,3 +52,10 @@ class ChatSession(BaseModel):
     messages: list[ChatMessage] = Field(
         default_factory=list
     )
+
+class UpdateSessionRequest(BaseModel):
+
+    title: str = Field(
+        min_length=1,
+        max_length=100
+    )

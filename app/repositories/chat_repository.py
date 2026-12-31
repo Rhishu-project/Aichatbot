@@ -3,9 +3,9 @@ import asyncio
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from app.schemas.chat_schema import (
-    ChatSession,
-    ChatMessage
+from app.config.database import (
+    sessions_collection,
+    messages_collection
 )
 
 
@@ -13,41 +13,52 @@ class ChatRepository:
 
     def __init__(self):
 
-        self.sessions = {}
-
         self.locks = {}
 
 
-    # Create session
-    def create_session(
+    def get_lock(self, session_id):
+
+        return self.locks.setdefault(
+            session_id,
+            asyncio.Lock()
+        )
+
+
+    async def create_session(
         self,
+        user_id,
         title,
         assistant_type
     ):
 
-        session_id = str(uuid4())
-
         now = datetime.now(timezone.utc)
 
-        session = ChatSession(
-            session_id=session_id,
-            title=title,
-            assistant_type=assistant_type,
-            created_at=now,
-            updated_at=now
+        session = {
+            "_id": str(uuid4()),
+            "user_id": user_id,
+            "title": title,
+            "assistant_type": assistant_type,
+            "created_at": now,
+            "updated_at": now
+        }
+
+        await sessions_collection.insert_one(
+            session
         )
-
-        self.sessions[session_id] = session
-
-        self.locks[session_id] = asyncio.Lock()
 
         return session
 
 
-    # Get a single session
-    def get_session(self, session_id):
+    async def get_session(
+        self,
+        user_id,
+        session_id
+    ):
 
-        session = self.sessions.get(session_id)
+        session = await sessions_collection.find_one({
+            "_id": session_id,
+            "user_id": user_id
+        })
 
         if session is None:
 
@@ -56,76 +67,178 @@ class ChatRepository:
         return session
 
 
-    # Get all sessions
-    def get_sessions(self):
+    async def get_sessions(self, user_id):
 
-        return sorted(
-            self.sessions.values(),
-            key=lambda session: session.updated_at,
-            reverse=True
+        cursor = sessions_collection.find({
+            "user_id": user_id
+        }).sort([
+            ("updated_at", -1),
+            ("_id", -1)
+        ])
+
+        return await cursor.to_list(length=100)
+
+
+    async def get_history(
+        self,
+        user_id,
+        session_id,
+        limit=50,
+        skip=0
+    ):
+
+        await self.get_session(
+            user_id,
+            session_id
         )
 
+        cursor = messages_collection.find({
+            "user_id": user_id,
+            "session_id": session_id
+        }).sort([
+            ("created_at", -1),
+            ("_id", -1)
+        ]).skip(skip).limit(limit)
 
-    # Get session lock
-    def get_lock(self, session_id):
+        turns = await cursor.to_list(
+            length=limit
+        )
 
-        self.get_session(session_id)
+        history = []
 
-        return self.locks[session_id]
+        for turn in reversed(turns):
+
+            for message in turn["messages"]:
+
+                history.append({
+                    **message,
+                    "created_at": turn["created_at"]
+                })
+
+        return history
 
 
-    # Save a completed conversation turn
-    def save_turn(
+    async def save_turn(
         self,
+        user_id,
         session_id,
         question,
         answer
     ):
 
-        session = self.get_session(session_id)
+        await self.get_session(
+            user_id,
+            session_id
+        )
 
         now = datetime.now(timezone.utc)
 
-        session.messages.extend([
-            ChatMessage(
-                role="user",
-                content=question,
-                created_at=now
-            ),
-            ChatMessage(
-                role="model",
-                content=answer,
-                created_at=now
-            )
-        ])
+        turn = {
+            "_id": str(uuid4()),
+            "user_id": user_id,
+            "session_id": session_id,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": question
+                },
+                {
+                    "role": "model",
+                    "content": answer
+                }
+            ],
+            "created_at": now
+        }
 
-        session.updated_at = now
-
-        return session
-
-
-    # Clear history
-    def clear_history(self, session_id):
-
-        session = self.get_session(session_id)
-
-        session.messages.clear()
-
-        session.updated_at = datetime.now(
-            timezone.utc
+        await messages_collection.insert_one(
+            turn
         )
 
-        return session
+        await sessions_collection.update_one(
+            {
+                "_id": session_id,
+                "user_id": user_id
+            },
+            {
+                "$set": {
+                    "updated_at": now
+                }
+            }
+        )
+
+        return turn
 
 
-    # Delete session
-    def delete_session(self, session_id):
+    async def rename_session(
+        self,
+        user_id,
+        session_id,
+        title
+    ):
 
-        self.get_session(session_id)
+        await self.get_session(
+            user_id,
+            session_id
+        )
 
-        del self.sessions[session_id]
+        await sessions_collection.update_one(
+            {
+                "_id": session_id,
+                "user_id": user_id
+            },
+            {
+                "$set": {
+                    "title": title,
+                    "updated_at": datetime.now(
+                        timezone.utc
+                    )
+                }
+            }
+        )
 
-        del self.locks[session_id]
+        return await self.get_session(
+            user_id,
+            session_id
+        )
+
+
+    async def clear_history(
+        self,
+        user_id,
+        session_id
+    ):
+
+        await self.get_session(
+            user_id,
+            session_id
+        )
+
+        await messages_collection.delete_many({
+            "user_id": user_id,
+            "session_id": session_id
+        })
+
+
+    async def delete_session(
+        self,
+        user_id,
+        session_id
+    ):
+
+        await self.get_session(
+            user_id,
+            session_id
+        )
+
+        await messages_collection.delete_many({
+            "user_id": user_id,
+            "session_id": session_id
+        })
+
+        await sessions_collection.delete_one({
+            "_id": session_id,
+            "user_id": user_id
+        })
 
 
 chat_repository = ChatRepository()
